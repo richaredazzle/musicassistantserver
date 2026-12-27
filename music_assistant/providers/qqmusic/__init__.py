@@ -891,12 +891,6 @@ class QQMusicProvider(MusicProvider):
         """Call CgiGetEVkey directly and return (url, expiration)."""
         self.logger.warning("Trying CgiGetEVkey for %s (%s)", song_mid, file_type)
 
-        attrs = [
-            a for a in dir(self._qq_client)
-            if any(k in a.lower() for k in ("session", "client", "http", "request"))
-        ]
-        self.logger.warning("QQClient candidate attrs: %s", attrs)
-
         filename = self._build_evkey_filename(media_mid, file_type)
         guid = str(random.randint(10000, 99999))
         uin = str(self._credential.musicid)
@@ -927,39 +921,72 @@ class QQMusicProvider(MusicProvider):
             },
         }
 
+        # Try 1: use QQClient.request_api if available
+        data: Any = None
         try:
-            async with self._api_semaphore, self._throttler.acquire():
-                session = (
-                    getattr(self._qq_client, "_session", None)
-                    or getattr(self._qq_client, "_client", None)
-                    or getattr(self._qq_client, "_http_client", None)
-                    or getattr(self._qq_client, "session", None)
+            request_api = getattr(self._qq_client, "request_api", None)
+            if request_api is not None:
+                self.logger.warning("CgiGetEVkey: trying QQClient.request_api")
+                async with self._api_semaphore, self._throttler.acquire():
+                    # request_api expects data as list of request items in qqmusic_api 0.9.x
+                    try:
+                        resp_obj = await request_api(
+                            data=[
+                                {
+                                    "module": "music.vkey.GetEVkey",
+                                    "method": "CgiGetEVkey",
+                                    "param": payload["req_1"]["param"],
+                                }
+                            ],
+                            comm=payload["comm"],
+                            credential=self._credential,
+                        )
+                    except TypeError:
+                        # Fallback: maybe request_api takes raw dict payload
+                        resp_obj = await request_api(
+                            data=payload,
+                            credential=self._credential,
+                        )
+                data = resp_obj.model_dump() if hasattr(resp_obj, "model_dump") else resp_obj
+                self.logger.warning(
+                    "CgiGetEVkey request_api response for %s: %s", song_mid, str(data)[:600]
                 )
-                if session is None:
-                    self.logger.warning("CgiGetEVkey: no HTTP session attribute found")
-                    return ("", None)
-
-                async with session.post(
-                    "https://u.y.qq.com/cgi-bin/musicu.fcg",
-                    json=payload,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Referer": "https://y.qq.com/",
-                    },
-                ) as resp:
-                    data = await resp.json()
-
-            self.logger.warning(
-                "CgiGetEVkey raw response for %s: %s", song_mid, str(data)[:600]
-            )
         except Exception as err:
-            self.logger.warning("CgiGetEVkey request failed for %s: %s", song_mid, err)
+            self.logger.warning("CgiGetEVkey request_api failed for %s: %s", song_mid, err)
+
+        # Try 2: direct httpx POST using the module-level httpx client
+        if not data:
+            try:
+                import httpx
+
+                self.logger.warning("CgiGetEVkey: trying direct httpx POST")
+                async with self._api_semaphore, self._throttler.acquire():
+                    async with httpx.AsyncClient(timeout=15) as client:
+                        resp = await client.post(
+                            "https://u.y.qq.com/cgi-bin/musicu.fcg",
+                            json=payload,
+                            headers={
+                                "Content-Type": "application/json",
+                                "Referer": "https://y.qq.com/",
+                                "User-Agent": "Mozilla/5.0",
+                            },
+                        )
+                        data = resp.json()
+                self.logger.warning(
+                    "CgiGetEVkey httpx response for %s: %s", song_mid, str(data)[:600]
+                )
+            except Exception as err:
+                self.logger.warning("CgiGetEVkey httpx failed for %s: %s", song_mid, err)
+                return ("", None)
+
+        if not isinstance(data, dict):
+            self.logger.warning("CgiGetEVkey: unexpected response type %s", type(data))
             return ("", None)
 
         req_data = data.get("req_1", {}).get("data", {})
         midurlinfo = req_data.get("midurlinfo", [])
         if not midurlinfo:
-            self.logger.warning("CgiGetEVkey: no midurlinfo in response for %s", song_mid)
+            self.logger.warning("CgiGetEVkey: no midurlinfo for %s: %s", song_mid, str(data)[:400])
             return ("", None)
 
         info = midurlinfo[0]
@@ -1320,4 +1347,5 @@ class QQMusicProvider(MusicProvider):
             )
         )
         return [self._parse_track(song.model_dump()) for song in response.song_list if song.mid]
+
 
