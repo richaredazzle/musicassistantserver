@@ -889,6 +889,14 @@ class QQMusicProvider(MusicProvider):
         self, song_mid: str, media_mid: str, file_type: Any
     ) -> tuple[str, int | None]:
         """Call CgiGetEVkey directly and return (url, expiration)."""
+        self.logger.warning("Trying CgiGetEVkey for %s (%s)", song_mid, file_type)
+
+        attrs = [
+            a for a in dir(self._qq_client)
+            if any(k in a.lower() for k in ("session", "client", "http", "request"))
+        ]
+        self.logger.warning("QQClient candidate attrs: %s", attrs)
+
         filename = self._build_evkey_filename(media_mid, file_type)
         guid = str(random.randint(10000, 99999))
         uin = str(self._credential.musicid)
@@ -921,11 +929,16 @@ class QQMusicProvider(MusicProvider):
 
         try:
             async with self._api_semaphore, self._throttler.acquire():
-                session = getattr(self._qq_client, "_session", None) or getattr(
-                    self._qq_client, "_client", None
+                session = (
+                    getattr(self._qq_client, "_session", None)
+                    or getattr(self._qq_client, "_client", None)
+                    or getattr(self._qq_client, "_http_client", None)
+                    or getattr(self._qq_client, "session", None)
                 )
                 if session is None:
+                    self.logger.warning("CgiGetEVkey: no HTTP session attribute found")
                     return ("", None)
+
                 async with session.post(
                     "https://u.y.qq.com/cgi-bin/musicu.fcg",
                     json=payload,
@@ -935,17 +948,28 @@ class QQMusicProvider(MusicProvider):
                     },
                 ) as resp:
                     data = await resp.json()
+
+            self.logger.warning(
+                "CgiGetEVkey raw response for %s: %s", song_mid, str(data)[:600]
+            )
         except Exception as err:
-            self.logger.debug("CgiGetEVkey request failed for %s: %s", song_mid, err)
+            self.logger.warning("CgiGetEVkey request failed for %s: %s", song_mid, err)
             return ("", None)
 
         req_data = data.get("req_1", {}).get("data", {})
         midurlinfo = req_data.get("midurlinfo", [])
         if not midurlinfo:
+            self.logger.warning("CgiGetEVkey: no midurlinfo in response for %s", song_mid)
             return ("", None)
 
         info = midurlinfo[0]
         if info.get("result") != 0 or not info.get("purl"):
+            self.logger.warning(
+                "CgiGetEVkey: result=%s purl=%s for %s",
+                info.get("result"),
+                bool(info.get("purl")),
+                song_mid,
+            )
             return ("", None)
 
         purl = info["purl"]
@@ -964,7 +988,6 @@ class QQMusicProvider(MusicProvider):
         if not cdn_base:
             cdn_base = await self._get_cdn_base()
         return (f"{cdn_base.rstrip('/')}/{purl.lstrip('/')}", None)
-
     async def _resolve_stream_url(
         self, item_id: str, track: QQMusicSong
     ) -> tuple[str, Any | None, bool, int | None, int | None]:
@@ -1297,3 +1320,4 @@ class QQMusicProvider(MusicProvider):
             )
         )
         return [self._parse_track(song.model_dump()) for song in response.song_list if song.mid]
+
