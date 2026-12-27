@@ -1,9 +1,11 @@
-"""QQ Music provider implementation."""
+﻿"""QQ Music provider implementation."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import random
 import re
 import time
 from asyncio import Semaphore
@@ -262,8 +264,6 @@ class QQMusicProvider(MusicProvider):
             guess_response = await self._run_with_session(self._qq_recommend.get_guess_recommend())
             items.extend(self._parse_items(self._parse_track, guess_response.songs))
             if not items:
-                # Fall back to radar recommendations when the personalised
-                # guess endpoint yields no usable tracks.
                 radar_response = await self._run_with_session(
                     self._qq_recommend.get_radar_recommend()
                 )
@@ -423,13 +423,11 @@ class QQMusicProvider(MusicProvider):
             raise MediaNotFoundError(f"Track {prov_track_id} not found")
         track = self._parse_track(response.track.model_dump())
         try:
-            # Prefer normal lyric first: this is typically LRC and works best for MA synced scroll.
             lyric_response = await self._run_with_session(
                 self._qq_lyric.get_lyric(prov_track_id, qrc=False, trans=True)
             )
             lyric_text = lyric_response.lyric.strip()
             trans_text = lyric_response.trans.strip()
-            # Fallback to QRC when standard lyric is empty/unavailable.
             if not lyric_text:
                 lyric_response = await self._run_with_session(
                     self._qq_lyric.get_lyric(prov_track_id, qrc=True, trans=True)
@@ -440,7 +438,6 @@ class QQMusicProvider(MusicProvider):
                 if _LRC_TIMESTAMP_PATTERN.search(lyric_text):
                     track.metadata.lrc_lyrics = normalize_qq_lyric_text(lyric_text)
                 else:
-                    # QRC (e.g. [36438,1880]当(36438,161)...) -> LRC for synced display.
                     qrc_lrc = qrc_to_lrc(lyric_text)
                     if qrc_lrc:
                         track.metadata.lrc_lyrics = qrc_lrc
@@ -592,7 +589,6 @@ class QQMusicProvider(MusicProvider):
         )
         if not response.info.id:
             raise MediaNotFoundError(f"Playlist {prov_playlist_id} not found")
-        # Ensure parsed playlist keeps composite id including dirid.
         playlist_obj = response.info.model_dump()
         playlist_obj.update(id=dissid, dirid=dirid)
         return self._parse_playlist(
@@ -776,7 +772,6 @@ class QQMusicProvider(MusicProvider):
         if not self._credential:
             raise LoginFailed("QQ Music credential is not initialized")
         now = time.monotonic()
-        # Avoid checking expiry on every single API call.
         if (now - self._last_credential_check_monotonic) < 300:
             return
         async with self._credential_refresh_lock:
@@ -880,6 +875,96 @@ class QQMusicProvider(MusicProvider):
             ]
         return [SongFileType.MP3_128]
 
+    def _build_evkey_filename(self, media_mid: str, file_type: Any) -> str:
+        """Construct filename for CgiGetEVkey based on file type."""
+        if file_type in (SongFileType.MP3_128, SpecialSongFileType.TRY):
+            return f"M500{media_mid}.mp3"
+        if file_type == SongFileType.MP3_320:
+            return f"M800{media_mid}.mp3"
+        if file_type in (SongFileType.FLAC, SongFileType.MASTER):
+            return f"F000{media_mid}.flac"
+        return f"M500{media_mid}.mp3"
+
+    async def _resolve_via_evkey(
+        self, song_mid: str, media_mid: str, file_type: Any
+    ) -> tuple[str, int | None]:
+        """Call CgiGetEVkey directly and return (url, expiration)."""
+        filename = self._build_evkey_filename(media_mid, file_type)
+        guid = str(random.randint(10000, 99999))
+        uin = str(self._credential.musicid)
+        authst = getattr(self._credential, "musickey", "") or ""
+        login_type = getattr(self._credential, "login_type", 1) or 1
+
+        payload = {
+            "comm": {
+                "authst": authst,
+                "ct": "24",
+                "cv": "0",
+                "uin": uin,
+                "tmeLoginType": str(login_type),
+            },
+            "req_1": {
+                "module": "music.vkey.GetEVkey",
+                "method": "CgiGetEVkey",
+                "param": {
+                    "filename": [filename],
+                    "guid": guid,
+                    "songmid": [song_mid],
+                    "songtype": [0],
+                    "uin": uin,
+                    "loginflag": 1,
+                    "platform": "20",
+                    "xcdn": 1,
+                },
+            },
+        }
+
+        try:
+            async with self._api_semaphore, self._throttler.acquire():
+                session = getattr(self._qq_client, "_session", None) or getattr(
+                    self._qq_client, "_client", None
+                )
+                if session is None:
+                    return ("", None)
+                async with session.post(
+                    "https://u.y.qq.com/cgi-bin/musicu.fcg",
+                    json=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Referer": "https://y.qq.com/",
+                    },
+                ) as resp:
+                    data = await resp.json()
+        except Exception as err:
+            self.logger.debug("CgiGetEVkey request failed for %s: %s", song_mid, err)
+            return ("", None)
+
+        req_data = data.get("req_1", {}).get("data", {})
+        midurlinfo = req_data.get("midurlinfo", [])
+        if not midurlinfo:
+            return ("", None)
+
+        info = midurlinfo[0]
+        if info.get("result") != 0 or not info.get("purl"):
+            return ("", None)
+
+        purl = info["purl"]
+        if purl.startswith(("http://", "https://")):
+            return (purl, None)
+
+        sips = req_data.get("sip", [])
+        cdn_base = next(
+            (
+                s.rstrip("/")
+                for s in sips
+                if isinstance(s, str) and s.startswith(("http://", "https://"))
+            ),
+            None,
+        )
+        if not cdn_base:
+            cdn_base = await self._get_cdn_base()
+        return (f"{cdn_base.rstrip('/')}/{purl.lstrip('/')}", None)
+
     async def _resolve_stream_url(
         self, item_id: str, track: QQMusicSong
     ) -> tuple[str, Any | None, bool, int | None, int | None]:
@@ -908,6 +993,19 @@ class QQMusicProvider(MusicProvider):
             url, stream_expiration = await self._extract_stream_url(url_response, song_mid)
             if url.startswith("http"):
                 return (url, file_type, False, None, stream_expiration)
+
+            # Fallback: when GetVkey returns 104003 or empty purl, try CgiGetEVkey directly
+            media_mid = track.file.media_mid or song_mid
+            evkey_url, evkey_expiration = await self._resolve_via_evkey(
+                song_mid, media_mid, file_type
+            )
+            if evkey_url.startswith("http"):
+                self.logger.info(
+                    "QQ Music CgiGetEVkey fallback succeeded for %s (%s)",
+                    song_mid,
+                    file_type,
+                )
+                return (evkey_url, file_type, False, None, evkey_expiration or stream_expiration)
 
         # Use QQ Music's officially provided preview stream when full playback is unavailable.
         if first_vs := next((vs for vs in track.vs if vs), None):
@@ -1037,7 +1135,6 @@ class QQMusicProvider(MusicProvider):
                 return 0
             return self._to_positive_int(size_new_list[index])
 
-        # QQMusicApi docs: size_new[0] is "master" (24bit/192kHz).
         if _size_new_at(0):
             return (
                 AudioFormat(content_type=ContentType.FLAC, sample_rate=192000, bit_depth=24),
@@ -1107,12 +1204,7 @@ class QQMusicProvider(MusicProvider):
     def _parse_items[T](
         self, parse: Callable[[dict[str, Any]], T], sdk_items: Iterable[Any]
     ) -> list[T]:
-        """
-        Parse QQ Music SDK models, logging and skipping the ones that are malformed.
-
-        :param parse: The parser that turns an SDK model dump into a media item.
-        :param sdk_items: The SDK models to parse.
-        """
+        """Parse QQ Music SDK models, logging and skipping the ones that are malformed."""
         parsed: list[T] = []
         for sdk_item in sdk_items:
             try:
@@ -1152,13 +1244,7 @@ class QQMusicProvider(MusicProvider):
     async def _resolve_song_info_batch(
         self, prov_track_ids: list[str]
     ) -> dict[str, tuple[int, int]]:
-        """
-        Resolve provider track ids to numeric song ids and QQ song types.
-
-        Tracks QQ Music does not return are left out.
-
-        :param prov_track_ids: The provider track ids (song mid or numeric song id).
-        """
+        """Resolve provider track ids to numeric song ids and QQ song types."""
         songs_info = {
             track_id: (int(track_id), 0) for track_id in prov_track_ids if track_id.isdigit()
         }
