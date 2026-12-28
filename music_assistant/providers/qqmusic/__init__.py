@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import httpx
+from urllib.parse import urlparse
 import json
 import logging
 import random
@@ -887,7 +889,6 @@ class QQMusicProvider(MusicProvider):
 
     async def _pick_working_cdn_url(self, cdn_bases: list[str], purl: str, song_mid: str) -> str:
         """Probe CDN bases with a Range request and return the first URL that responds 200/206."""
-        import httpx
 
         rel = purl.lstrip("/")
         candidates = []
@@ -958,7 +959,6 @@ class QQMusicProvider(MusicProvider):
 
         data: Any = None
         try:
-            import httpx
 
             self.logger.warning("CgiGetEVkey: trying direct httpx POST")
             async with self._api_semaphore, self._throttler.acquire():
@@ -1010,7 +1010,6 @@ class QQMusicProvider(MusicProvider):
         for s in sips:
             if isinstance(s, str) and s.startswith(("http://", "https://")):
                 # sip entries sometimes already include a path/query; take scheme+host only
-                from urllib.parse import urlparse
 
                 parsed = urlparse(s)
                 base = f"{parsed.scheme}://{parsed.netloc}"
@@ -1034,7 +1033,6 @@ class QQMusicProvider(MusicProvider):
         return (url, None)
     async def _probe_url(self, url: str, song_mid: str) -> bool:
         """Return True if the URL responds 200/206 to a Range request."""
-        import httpx
 
         try:
             async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
