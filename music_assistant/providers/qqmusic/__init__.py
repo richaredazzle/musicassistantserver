@@ -1032,6 +1032,28 @@ class QQMusicProvider(MusicProvider):
         if not url:
             return ("", None)
         return (url, None)
+    async def _probe_url(self, url: str, song_mid: str) -> bool:
+        """Return True if the URL responds 200/206 to a Range request."""
+        import httpx
+
+        try:
+            async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+                resp = await client.get(
+                    url,
+                    headers={
+                        "Range": "bytes=0-0",
+                        "User-Agent": "Mozilla/5.0",
+                        "Referer": "https://y.qq.com/",
+                    },
+                )
+            self.logger.warning(
+                "QQ Music URL probe -> HTTP %s for %s", resp.status_code, song_mid
+            )
+            return resp.status_code in (200, 206)
+        except Exception as err:
+            self.logger.warning("QQ Music URL probe failed for %s: %s", song_mid, err)
+            return False
+
     async def _resolve_stream_url(
         self, item_id: str, track: QQMusicSong
     ) -> tuple[str, Any | None, bool, int | None, int | None]:
@@ -1059,9 +1081,16 @@ class QQMusicProvider(MusicProvider):
             )
             url, stream_expiration = await self._extract_stream_url(url_response, song_mid)
             if url.startswith("http"):
-                return (url, file_type, False, None, stream_expiration)
+                # Probe before accepting - CDN may return 403
+                if await self._probe_url(url, song_mid):
+                    return (url, file_type, False, None, stream_expiration)
+                self.logger.warning(
+                    "QQ Music get_song_urls URL failed probe (403?), trying CgiGetEVkey for %s",
+                    song_mid,
+                )
 
-            # Fallback: when GetVkey returns 104003 or empty purl, try CgiGetEVkey directly
+            # Fallback: when GetVkey returns 104003, empty purl, or URL fails probe,
+            # try CgiGetEVkey directly
             media_mid = track.file.media_mid or song_mid
             evkey_url, evkey_expiration = await self._resolve_via_evkey(
                 song_mid, media_mid, file_type
@@ -1108,7 +1137,6 @@ class QQMusicProvider(MusicProvider):
             preview_duration,
             stream_expiration,
         )
-
     async def _extract_stream_url(
         self, url_response: GetSongUrlsResponse, item_id: str
     ) -> tuple[str, int | None]:
@@ -1364,6 +1392,7 @@ class QQMusicProvider(MusicProvider):
             )
         )
         return [self._parse_track(song.model_dump()) for song in response.song_list if song.mid]
+
 
 
 
