@@ -885,6 +885,41 @@ class QQMusicProvider(MusicProvider):
             return f"F000{media_mid}.flac"
         return f"M500{media_mid}.mp3"
 
+    async def _pick_working_cdn_url(self, cdn_bases: list[str], purl: str, song_mid: str) -> str:
+        """Probe CDN bases with a Range request and return the first URL that responds 200/206."""
+        import httpx
+
+        rel = purl.lstrip("/")
+        candidates = []
+        for base in cdn_bases:
+            base = base.rstrip("/")
+            if base not in candidates:
+                candidates.append(base)
+
+        for base in candidates:
+            url = f"{base}/{rel}"
+            try:
+                async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+                    resp = await client.get(
+                        url,
+                        headers={
+                            "Range": "bytes=0-0",
+                            "User-Agent": "Mozilla/5.0",
+                            "Referer": "https://y.qq.com/",
+                        },
+                    )
+                self.logger.warning(
+                    "CgiGetEVkey CDN probe %s -> HTTP %s for %s", base, resp.status_code, song_mid
+                )
+                if resp.status_code in (200, 206):
+                    return url
+            except Exception as err:
+                self.logger.warning(
+                    "CgiGetEVkey CDN probe %s failed: %s", base, err
+                )
+        # fall back to first candidate if none succeeded
+        return f"{candidates[0]}/{rel}" if candidates else ""
+
     async def _resolve_via_evkey(
         self, song_mid: str, media_mid: str, file_type: Any
     ) -> tuple[str, int | None]:
@@ -921,63 +956,29 @@ class QQMusicProvider(MusicProvider):
             },
         }
 
-        # Try 1: use QQClient.request_api if available
         data: Any = None
         try:
-            request_api = getattr(self._qq_client, "request_api", None)
-            if request_api is not None:
-                self.logger.warning("CgiGetEVkey: trying QQClient.request_api")
-                async with self._api_semaphore, self._throttler.acquire():
-                    # request_api expects data as list of request items in qqmusic_api 0.9.x
-                    try:
-                        resp_obj = await request_api(
-                            data=[
-                                {
-                                    "module": "music.vkey.GetEVkey",
-                                    "method": "CgiGetEVkey",
-                                    "param": payload["req_1"]["param"],
-                                }
-                            ],
-                            comm=payload["comm"],
-                            credential=self._credential,
-                        )
-                    except TypeError:
-                        # Fallback: maybe request_api takes raw dict payload
-                        resp_obj = await request_api(
-                            data=payload,
-                            credential=self._credential,
-                        )
-                data = resp_obj.model_dump() if hasattr(resp_obj, "model_dump") else resp_obj
-                self.logger.warning(
-                    "CgiGetEVkey request_api response for %s: %s", song_mid, str(data)[:600]
-                )
+            import httpx
+
+            self.logger.warning("CgiGetEVkey: trying direct httpx POST")
+            async with self._api_semaphore, self._throttler.acquire():
+                async with httpx.AsyncClient(timeout=15) as client:
+                    resp = await client.post(
+                        "https://u.y.qq.com/cgi-bin/musicu.fcg",
+                        json=payload,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Referer": "https://y.qq.com/",
+                            "User-Agent": "Mozilla/5.0",
+                        },
+                    )
+                    data = resp.json()
+            self.logger.warning(
+                "CgiGetEVkey httpx response for %s: %s", song_mid, str(data)[:600]
+            )
         except Exception as err:
-            self.logger.warning("CgiGetEVkey request_api failed for %s: %s", song_mid, err)
-
-        # Try 2: direct httpx POST using the module-level httpx client
-        if not data:
-            try:
-                import httpx
-
-                self.logger.warning("CgiGetEVkey: trying direct httpx POST")
-                async with self._api_semaphore, self._throttler.acquire():
-                    async with httpx.AsyncClient(timeout=15) as client:
-                        resp = await client.post(
-                            "https://u.y.qq.com/cgi-bin/musicu.fcg",
-                            json=payload,
-                            headers={
-                                "Content-Type": "application/json",
-                                "Referer": "https://y.qq.com/",
-                                "User-Agent": "Mozilla/5.0",
-                            },
-                        )
-                        data = resp.json()
-                self.logger.warning(
-                    "CgiGetEVkey httpx response for %s: %s", song_mid, str(data)[:600]
-                )
-            except Exception as err:
-                self.logger.warning("CgiGetEVkey httpx failed for %s: %s", song_mid, err)
-                return ("", None)
+            self.logger.warning("CgiGetEVkey httpx failed for %s: %s", song_mid, err)
+            return ("", None)
 
         if not isinstance(data, dict):
             self.logger.warning("CgiGetEVkey: unexpected response type %s", type(data))
@@ -1003,18 +1004,34 @@ class QQMusicProvider(MusicProvider):
         if purl.startswith(("http://", "https://")):
             return (purl, None)
 
+        # gather all CDN roots: sip array first, then dispatch fallback
         sips = req_data.get("sip", [])
-        cdn_base = next(
-            (
-                s.rstrip("/")
-                for s in sips
-                if isinstance(s, str) and s.startswith(("http://", "https://"))
-            ),
-            None,
-        )
-        if not cdn_base:
-            cdn_base = await self._get_cdn_base()
-        return (f"{cdn_base.rstrip('/')}/{purl.lstrip('/')}", None)
+        cdn_bases: list[str] = []
+        for s in sips:
+            if isinstance(s, str) and s.startswith(("http://", "https://")):
+                # sip entries sometimes already include a path/query; take scheme+host only
+                from urllib.parse import urlparse
+
+                parsed = urlparse(s)
+                base = f"{parsed.scheme}://{parsed.netloc}"
+                if base not in cdn_bases:
+                    cdn_bases.append(base)
+
+        try:
+            dispatch_base = await self._get_cdn_base()
+            if dispatch_base and dispatch_base.rstrip("/") not in cdn_bases:
+                cdn_bases.append(dispatch_base.rstrip("/"))
+        except Exception as err:
+            self.logger.warning("CgiGetEVkey: dispatch CDN fetch failed: %s", err)
+
+        if not cdn_bases:
+            self.logger.warning("CgiGetEVkey: no CDN bases available for %s", song_mid)
+            return ("", None)
+
+        url = await self._pick_working_cdn_url(cdn_bases, purl, song_mid)
+        if not url:
+            return ("", None)
+        return (url, None)
     async def _resolve_stream_url(
         self, item_id: str, track: QQMusicSong
     ) -> tuple[str, Any | None, bool, int | None, int | None]:
@@ -1347,5 +1364,6 @@ class QQMusicProvider(MusicProvider):
             )
         )
         return [self._parse_track(song.model_dump()) for song in response.song_list if song.mid]
+
 
 
