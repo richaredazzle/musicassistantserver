@@ -1033,7 +1033,6 @@ class QQMusicProvider(MusicProvider):
         return (url, None)
     async def _probe_url(self, url: str, song_mid: str) -> bool:
         """Return True if the URL responds 200/206 to a Range request."""
-
         try:
             async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
                 resp = await client.get(
@@ -1044,13 +1043,152 @@ class QQMusicProvider(MusicProvider):
                         "Referer": "https://y.qq.com/",
                     },
                 )
-            self.logger.warning(
+            self.logger.debug(
                 "QQ Music URL probe -> HTTP %s for %s", resp.status_code, song_mid
             )
             return resp.status_code in (200, 206)
         except Exception as err:
-            self.logger.warning("QQ Music URL probe failed for %s: %s", song_mid, err)
+            self.logger.debug("QQ Music URL probe failed for %s: %s", song_mid, err)
             return False
+
+    async def _pick_working_cdn_url(self, cdn_bases: list[str], purl: str, song_mid: str) -> str:
+        """Probe CDN bases with a Range request and return the first URL that responds 200/206."""
+        rel = purl.lstrip("/")
+        candidates = []
+        # prefer previously working CDN first
+        working = getattr(self, "_working_cdn", None)
+        if working and working in cdn_bases:
+            candidates.append(working)
+        for base in cdn_bases:
+            base = base.rstrip("/")
+            if base not in candidates:
+                candidates.append(base)
+
+        for base in candidates:
+            url = f"{base}/{rel}"
+            try:
+                async with httpx.AsyncClient(timeout=8, follow_redirects=True) as client:
+                    resp = await client.get(
+                        url,
+                        headers={
+                            "Range": "bytes=0-0",
+                            "User-Agent": "Mozilla/5.0",
+                            "Referer": "https://y.qq.com/",
+                        },
+                    )
+                self.logger.debug(
+                    "CgiGetEVkey CDN probe %s -> HTTP %s for %s", base, resp.status_code, song_mid
+                )
+                if resp.status_code in (200, 206):
+                    self._working_cdn = base
+                    return url
+            except Exception as err:
+                self.logger.debug("CgiGetEVkey CDN probe %s failed: %s", base, err)
+        return f"{candidates[0]}/{rel}" if candidates else ""
+
+    async def _resolve_via_evkey(
+        self, song_mid: str, media_mid: str, file_type: Any
+    ) -> tuple[str, int | None]:
+        """Call CgiGetEVkey directly and return (url, expiration)."""
+        self.logger.debug("Trying CgiGetEVkey for %s (%s)", song_mid, file_type)
+
+        filename = self._build_evkey_filename(media_mid, file_type)
+        guid = str(random.randint(10000, 99999))
+        uin = str(self._credential.musicid)
+        authst = getattr(self._credential, "musickey", "") or ""
+        login_type = getattr(self._credential, "login_type", 1) or 1
+
+        payload = {
+            "comm": {
+                "authst": authst,
+                "ct": "24",
+                "cv": "0",
+                "uin": uin,
+                "tmeLoginType": str(login_type),
+            },
+            "req_1": {
+                "module": "music.vkey.GetEVkey",
+                "method": "CgiGetEVkey",
+                "param": {
+                    "filename": [filename],
+                    "guid": guid,
+                    "songmid": [song_mid],
+                    "songtype": [0],
+                    "uin": uin,
+                    "loginflag": 1,
+                    "platform": "20",
+                    "xcdn": 1,
+                },
+            },
+        }
+
+        data: Any = None
+        try:
+            self.logger.debug("CgiGetEVkey: trying direct httpx POST")
+            async with self._api_semaphore, self._throttler.acquire():
+                async with httpx.AsyncClient(timeout=15) as client:
+                    resp = await client.post(
+                        "https://u.y.qq.com/cgi-bin/musicu.fcg",
+                        json=payload,
+                        headers={
+                            "Content-Type": "application/json",
+                            "Referer": "https://y.qq.com/",
+                            "User-Agent": "Mozilla/5.0",
+                        },
+                    )
+                    data = resp.json()
+            self.logger.debug(
+                "CgiGetEVkey httpx response for %s: %s", song_mid, str(data)[:600]
+            )
+        except Exception as err:
+            self.logger.warning("CgiGetEVkey httpx failed for %s: %s", song_mid, err)
+            return ("", None)
+
+        if not isinstance(data, dict):
+            return ("", None)
+
+        req_data = data.get("req_1", {}).get("data", {})
+        midurlinfo = req_data.get("midurlinfo", [])
+        if not midurlinfo:
+            return ("", None)
+
+        info = midurlinfo[0]
+        if info.get("result") != 0 or not info.get("purl"):
+            self.logger.debug(
+                "CgiGetEVkey: result=%s purl=%s for %s",
+                info.get("result"),
+                bool(info.get("purl")),
+                song_mid,
+            )
+            return ("", None)
+
+        purl = info["purl"]
+        if purl.startswith(("http://", "https://")):
+            return (purl, None)
+
+        sips = req_data.get("sip", [])
+        cdn_bases: list[str] = []
+        for s in sips:
+            if isinstance(s, str) and s.startswith(("http://", "https://")):
+                parsed = urlparse(s)
+                base = f"{parsed.scheme}://{parsed.netloc}"
+                if base not in cdn_bases:
+                    cdn_bases.append(base)
+
+        try:
+            dispatch_base = await self._get_cdn_base()
+            if dispatch_base and dispatch_base.rstrip("/") not in cdn_bases:
+                cdn_bases.append(dispatch_base.rstrip("/"))
+        except Exception as err:
+            self.logger.debug("CgiGetEVkey: dispatch CDN fetch failed: %s", err)
+
+        if not cdn_bases:
+            return ("", None)
+
+        url = await self._pick_working_cdn_url(cdn_bases, purl, song_mid)
+        if not url:
+            return ("", None)
+        return (url, None)
 
     async def _resolve_stream_url(
         self, item_id: str, track: QQMusicSong
@@ -1062,6 +1200,7 @@ class QQMusicProvider(MusicProvider):
         preview_duration = None
         stream_expiration = None
         song_mid = track.mid
+        media_mid = track.file.media_mid or song_mid
         file_info = [
             SongFileInfo(
                 song_mid,
@@ -1070,6 +1209,20 @@ class QQMusicProvider(MusicProvider):
             )
         ]
 
+        # Try CgiGetEVkey first since get_song_urls consistently returns 403 URLs
+        for file_type in self._get_candidate_file_types():
+            evkey_url, evkey_expiration = await self._resolve_via_evkey(
+                song_mid, media_mid, file_type
+            )
+            if evkey_url.startswith("http"):
+                self.logger.info(
+                    "QQ Music CgiGetEVkey succeeded for %s (%s)",
+                    song_mid,
+                    file_type,
+                )
+                return (evkey_url, file_type, False, None, evkey_expiration or None)
+
+        # Fallback to original get_song_urls method
         for file_type in self._get_candidate_file_types():
             url_response = await self._run_with_session(
                 self._qq_song.get_song_urls(
@@ -1078,28 +1231,8 @@ class QQMusicProvider(MusicProvider):
                 )
             )
             url, stream_expiration = await self._extract_stream_url(url_response, song_mid)
-            if url.startswith("http"):
-                # Probe before accepting - CDN may return 403
-                if await self._probe_url(url, song_mid):
-                    return (url, file_type, False, None, stream_expiration)
-                self.logger.warning(
-                    "QQ Music get_song_urls URL failed probe (403?), trying CgiGetEVkey for %s",
-                    song_mid,
-                )
-
-            # Fallback: when GetVkey returns 104003, empty purl, or URL fails probe,
-            # try CgiGetEVkey directly
-            media_mid = track.file.media_mid or song_mid
-            evkey_url, evkey_expiration = await self._resolve_via_evkey(
-                song_mid, media_mid, file_type
-            )
-            if evkey_url.startswith("http"):
-                self.logger.info(
-                    "QQ Music CgiGetEVkey fallback succeeded for %s (%s)",
-                    song_mid,
-                    file_type,
-                )
-                return (evkey_url, file_type, False, None, evkey_expiration or stream_expiration)
+            if url.startswith("http") and await self._probe_url(url, song_mid):
+                return (url, file_type, False, None, stream_expiration)
 
         # Use QQ Music's officially provided preview stream when full playback is unavailable.
         if first_vs := next((vs for vs in track.vs if vs), None):
